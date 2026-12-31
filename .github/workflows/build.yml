@@ -201,13 +201,29 @@ jobs:
       - name: Compile kernel
         working-directory: kernel
         run: |
+          # 为 32 位 compat vDSO 建一个隔离目录，避免 clang --prefix=/usr/bin/ 回退到宿主的 x86_64 ld
+          rm -rf /tmp/arm32-bin && mkdir -p /tmp/arm32-bin
+          for f in /usr/bin/arm-linux-gnueabihf-*; do
+            ln -sf "$f" /tmp/arm32-bin/
+          done
+          ln -sf /usr/bin/arm-linux-gnueabihf-ld.bfd /tmp/arm32-bin/ld
+          ln -sf /usr/bin/arm-linux-gnueabihf-ld.bfd /tmp/arm32-bin/ld.bfd
+          ln -sf /usr/bin/arm-linux-gnueabihf-as /tmp/arm32-bin/as
+
+          # 打印 vdso32 链接定义，方便排查（耗时可忽略）
+          grep -nE "CLANG_TRIPLE_ARM32|CROSS_COMPILE_ARM32|CROSS_COMPILE_COMPAT|cmd_vdsold|CC_ARM32|GCC_TOOLCHAIN32" \
+            arch/arm64/kernel/vdso32/Makefile arch/arm64/Makefile || true
+
           make -j"$(nproc)" O=out \
             ARCH=arm64 \
             LLVM=1 LLVM_IAS=1 \
             CC=clang \
+            LD=ld.lld \
             CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabihf- \
+            CLANG_TRIPLE_ARM32=arm-linux-gnueabihf- \
+            CROSS_COMPILE=/usr/bin/aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=/tmp/arm32-bin/arm-linux-gnueabihf- \
+            CROSS_COMPILE_COMPAT=/tmp/arm32-bin/arm-linux-gnueabihf- \
             KCFLAGS="-Wno-error" \
             Image.gz-dtb
 
