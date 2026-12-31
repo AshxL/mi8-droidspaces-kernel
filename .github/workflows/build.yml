@@ -37,16 +37,35 @@ jobs:
           echo "=== Available non-GKI Patches ==="
           ls -la ../droidspaces/Documentation/resources/kernel-patches/non-GKI/
 
-          for p in ../droidspaces/Documentation/resources/kernel-patches/non-GKI/*.patch; do
-            echo ">>> Applying: $p"
-            # Linux 4.9 cgroup 源码路径是 kernel/cgroup.c 而非 kernel/cgroup/cgroup.c
-            cp "$p" /tmp/current.patch
-            if [ ! -f kernel/cgroup/cgroup.c ] && [ -f kernel/cgroup.c ]; then
-              sed -i 's|kernel/cgroup/cgroup\.c|kernel/cgroup.c|g' /tmp/current.patch
-            fi
-            patch -p1 --forward < /tmp/current.patch
-          done
+          # 1) 01 补丁：LineageOS 22.2 已移除旧的 xt_qtaguid 模块（改用 eBPF），不存在则安全跳过
+          PATCH_01="../droidspaces/Documentation/resources/kernel-patches/non-GKI/01.fix_kernel_panic_in_xt_qtaguid.patch"
+          if [ -f net/netfilter/xt_qtaguid.c ]; then
+            echo ">>> Applying 01 (xt_qtaguid exists)"
+            patch -p1 --forward --batch < "$PATCH_01"
+          else
+            echo ">>> Skipping 01: net/netfilter/xt_qtaguid.c not found (already removed in LineageOS, safe to skip)"
+          fi
 
+          # 2) 02 补丁：cgroup 文件前缀兼容（4.9 源码路径为 kernel/cgroup.c）
+          for p in ../droidspaces/Documentation/resources/kernel-patches/non-GKI/02.*.patch; do
+            echo ">>> Checking: $p"
+            cp "$p" /tmp/patch02.patch
+            if [ ! -f kernel/cgroup/cgroup.c ] && [ -f kernel/cgroup.c ]; then
+              echo ">>> Rewriting path kernel/cgroup/cgroup.c -> kernel/cgroup.c for Linux 4.9"
+              sed -i 's|kernel/cgroup/cgroup\.c|kernel/cgroup.c|g' /tmp/patch02.patch
+            fi
+
+            if patch -p1 --dry-run --forward --batch < /tmp/patch02.patch; then
+              echo ">>> Applying: $p"
+              patch -p1 --forward --batch < /tmp/patch02.patch
+            else
+              echo ">>> ERROR: Patch 02 did not apply cleanly. Patch content:"
+              cat /tmp/patch02.patch
+              echo "=== cgroup_add_file in kernel/cgroup.c ==="
+              grep -n -C 15 "cgroup_add_file(" kernel/cgroup.c || true
+              exit 1
+            fi
+          done
       - name: Prepare defconfig + Droidspaces fragment
         working-directory: kernel
         run: |
