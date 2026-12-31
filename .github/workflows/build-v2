@@ -1,0 +1,463 @@
+name: Build Mi 8 (dipper) Droidspaces Kernel v2
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            bc bison build-essential ccache curl flex git \
+            libssl-dev libncurses-dev libelf-dev lz4 zstd \
+            python3 unzip zip rsync cpio \
+            clang lld llvm \
+            gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            gcc-arm-linux-gnueabihf binutils-arm-linux-gnueabihf
+
+      - name: Clone kernel source, Droidspaces-OSS, and AnyKernel3
+        run: |
+          git clone --depth=1 -b lineage-22.2 \
+            https://github.com/LineageOS/android_kernel_xiaomi_sdm845.git kernel
+          git clone --depth=1 \
+            https://github.com/ravindu644/Droidspaces-OSS.git droidspaces
+          git clone --depth=1 \
+            https://github.com/osm0sis/AnyKernel3.git anykernel3
+
+      - name: Show kernel version & apply Droidspaces non-GKI patches
+        working-directory: kernel
+        run: |
+          echo "=== Kernel Version ==="
+          head -n 5 Makefile
+          echo "=== Available non-GKI Patches ==="
+          ls -la ../droidspaces/Documentation/resources/kernel-patches/non-GKI/
+
+          # 1) 01 补丁：LineageOS 22.2 已移除旧的 xt_qtaguid 模块（改用 eBPF），不存在则安全跳过
+          PATCH_01="../droidspaces/Documentation/resources/kernel-patches/non-GKI/01.fix_kernel_panic_in_xt_qtaguid.patch"
+          if [ -f net/netfilter/xt_qtaguid.c ]; then
+            echo ">>> Applying 01 (xt_qtaguid exists)"
+            patch -p1 --forward --batch < "$PATCH_01"
+          else
+            echo ">>> Skipping 01: net/netfilter/xt_qtaguid.c not found (already removed in LineageOS, safe to skip)"
+          fi
+
+          # 2) 02 补丁：cgroup 文件前缀兼容（4.9 源码路径为 kernel/cgroup.c）
+          for p in ../droidspaces/Documentation/resources/kernel-patches/non-GKI/02.*.patch; do
+            echo ">>> Checking: $p"
+            cp "$p" /tmp/patch02.patch
+            if [ ! -f kernel/cgroup/cgroup.c ] && [ -f kernel/cgroup.c ]; then
+              echo ">>> Rewriting path kernel/cgroup/cgroup.c -> kernel/cgroup.c for Linux 4.9"
+              sed -i 's|kernel/cgroup/cgroup\.c|kernel/cgroup.c|g' /tmp/patch02.patch
+            fi
+
+            if patch -p1 --dry-run --forward --batch < /tmp/patch02.patch; then
+              echo ">>> Applying: $p"
+              patch -p1 --forward --batch < /tmp/patch02.patch
+            else
+              echo ">>> ERROR: Patch 02 did not apply cleanly. Patch content:"
+              cat /tmp/patch02.patch
+              echo "=== cgroup_add_file in kernel/cgroup.c ==="
+              grep -n -C 15 "cgroup_add_file(" kernel/cgroup.c || true
+              exit 1
+            fi
+          done
+
+      - name: Apply v2 system optimization patches (fq default + ZRAM lz4 + swappiness 200)
+        working-directory: kernel
+        run: |
+          python3 - << 'PY'
+          import re
+
+          # 1) Backport CONFIG_NET_SCH_DEFAULT into net/sched/Kconfig (Linux 4.9 lacks it)
+          kconfig_path = "net/sched/Kconfig"
+          s = open(kconfig_path, "r").read()
+          if "menuconfig NET_SCH_DEFAULT" not in s:
+              anchor = 'comment "Classification"'
+              assert anchor in s, f"Anchor {anchor!r} not found in {kconfig_path}"
+              block = """menuconfig NET_SCH_DEFAULT
+          \tbool "Allow override default queue discipline"
+          \thelp
+          \t  Support for selection of default queuing discipline.
+
+          if NET_SCH_DEFAULT
+
+          choice
+          \tprompt "Default queuing discipline"
+          \tdefault DEFAULT_PFIFO_FAST
+
+          \tconfig DEFAULT_FQ
+          \t\tbool "Fair Queue" if NET_SCH_FQ
+
+          \tconfig DEFAULT_CODEL
+          \t\tbool "Controlled Delay" if NET_SCH_CODEL
+
+          \tconfig DEFAULT_FQ_CODEL
+          \t\tbool "Fair Queue Controlled Delay" if NET_SCH_FQ_CODEL
+
+          \tconfig DEFAULT_SFQ
+          \t\tbool "Stochastic Fair Queue" if NET_SCH_SFQ
+
+          \tconfig DEFAULT_PFIFO_FAST
+          \t\tbool "Priority FIFO Fast"
+          endchoice
+
+          config DEFAULT_NET_SCH
+          \tstring
+          \tdefault "pfifo_fast" if DEFAULT_PFIFO_FAST
+          \tdefault "fq" if DEFAULT_FQ
+          \tdefault "fq_codel" if DEFAULT_FQ_CODEL
+          \tdefault "sfq" if DEFAULT_SFQ
+          \tdefault "pfifo_fast"
+
+          endif
+
+          """
+              s = s.replace(anchor, block + anchor, 1)
+              open(kconfig_path, "w").write(s)
+              print("OK: patched net/sched/Kconfig")
+          else:
+              print("SKIP: NET_SCH_DEFAULT already present in net/sched/Kconfig")
+
+          # 2) Call qdisc_set_default(CONFIG_DEFAULT_NET_SCH) at late_initcall in net/sched/sch_api.c
+          sch_path = "net/sched/sch_api.c"
+          s = open(sch_path, "r").read()
+          if "CONFIG_NET_SCH_DEFAULT" not in s:
+              m = re.search(r"\bint\s+qdisc_set_default\s*\([^)]*\)\s*\{", s)
+              assert m, f"qdisc_set_default() not found in {sch_path}"
+              depth = 0
+              idx = m.end() - 1
+              while idx < len(s):
+                  if s[idx] == "{":
+                      depth += 1
+                  elif s[idx] == "}":
+                      depth -= 1
+                      if depth == 0:
+                          end_idx = idx + 1
+                          break
+                  idx += 1
+              else:
+                  raise RuntimeError("Closing brace of qdisc_set_default() not found")
+              late_block = (
+                  "\n\n#ifdef CONFIG_NET_SCH_DEFAULT\n"
+                  "/* Set default value from kernel config */\n"
+                  "static int __init sch_default_qdisc(void)\n"
+                  "{\n"
+                  "\treturn qdisc_set_default(CONFIG_DEFAULT_NET_SCH);\n"
+                  "}\n"
+                  "late_initcall(sch_default_qdisc);\n"
+                  "#endif\n"
+              )
+              s = s[:end_idx] + late_block + s[end_idx:]
+              open(sch_path, "w").write(s)
+              print("OK: patched net/sched/sch_api.c")
+          else:
+              print("SKIP: CONFIG_NET_SCH_DEFAULT already present in net/sched/sch_api.c")
+
+          # 3) Switch ZRAM default compressor from lzo to lz4 (keep stock 4.9 LZ4)
+          zram_path = "drivers/block/zram/zram_drv.c"
+          s = open(zram_path, "r").read()
+          m = re.search(r'(static\s+const\s+char\s+\*default_compressor\s*=\s*")([^"]+)(")', s)
+          assert m, f"default_compressor not found in {zram_path}"
+          old_comp = m.group(2)
+          s = s[:m.start()] + m.group(1) + "lz4" + m.group(3) + s[m.end():]
+          open(zram_path, "w").write(s)
+          print(f"OK: ZRAM default_compressor {old_comp} -> lz4")
+
+          # 4) Raise vm.swappiness ceiling 100 -> 200 in kernel/sysctl.c (leave ROM default untouched)
+          sysctl_path = "kernel/sysctl.c"
+          s = open(sysctl_path, "r").read()
+          if "two_hundred" not in s:
+              anchor = "static int one_hundred = 100;"
+              assert anchor in s, f"Anchor {anchor!r} not found in {sysctl_path}"
+              s = s.replace(anchor, anchor + "\nstatic int __maybe_unused two_hundred = 200;", 1)
+          sw_pat = re.compile(r'(\.procname\s*=\s*"swappiness".*?\.extra2\s*=\s*&)(one_hundred)(\s*,)', re.S)
+          m = sw_pat.search(s)
+          if m:
+              s = s[:m.start()] + m.group(1) + "two_hundred" + m.group(3) + s[m.end():]
+              open(sysctl_path, "w").write(s)
+              print("OK: vm.swappiness max 100 -> 200 in kernel/sysctl.c")
+          else:
+              assert "two_hundred" in s and re.search(r'\.procname\s*=\s*"swappiness".*?\.extra2\s*=\s*&two_hundred', s, re.S), \
+                  "Could not update vm.swappiness extra2 in kernel/sysctl.c"
+              print("SKIP: vm.swappiness already allows 200")
+
+          # 5) Raise per-cgroup memory.swappiness ceiling 100 -> 200 in mm/memcontrol.c
+          memcg_path = "mm/memcontrol.c"
+          s = open(memcg_path, "r").read()
+          fn_m = re.search(r"static\s+int\s+mem_cgroup_swappiness_write\s*\([^)]*\)\s*\{", s)
+          assert fn_m, f"mem_cgroup_swappiness_write() not found in {memcg_path}"
+          tail = s[fn_m.start():fn_m.start() + 500]
+          if "val > 100" in tail:
+              new_tail = tail.replace("val > 100", "val > 200", 1)
+              s = s[:fn_m.start()] + new_tail + s[fn_m.start() + 500:]
+              open(memcg_path, "w").write(s)
+              print("OK: mem_cgroup_swappiness_write max 100 -> 200")
+          else:
+              assert "val > 200" in tail, "Unexpected mem_cgroup_swappiness_write() body"
+              print("SKIP: memory.swappiness already allows 200")
+          PY
+
+      - name: Prepare defconfig + Droidspaces + v2 optimizations
+        working-directory: kernel
+        run: |
+          # 1) 合并小米 8 (dipper) 官方配置
+          cat arch/arm64/configs/vendor/xiaomi/mi845_defconfig \
+              arch/arm64/configs/vendor/xiaomi/dipper.config \
+              > arch/arm64/configs/dipper_merged_defconfig
+
+          # 2) Droidspaces 配置片段
+          cat << 'EOF' > ../droidspaces.config
+          # IPC
+          CONFIG_SYSCTL=y
+          CONFIG_SYSVIPC=y
+          CONFIG_POSIX_MQUEUE=y
+
+          # Namespaces
+          CONFIG_NAMESPACES=y
+          CONFIG_PID_NS=y
+          CONFIG_UTS_NS=y
+          CONFIG_IPC_NS=y
+
+          # System call filter
+          CONFIG_SECCOMP=y
+          CONFIG_SECCOMP_FILTER=y
+
+          # Cgroups
+          CONFIG_CGROUPS=y
+          CONFIG_CGROUP_DEVICE=y
+          CONFIG_CGROUP_SCHED=y
+          CONFIG_FAIR_GROUP_SCHED=y
+          CONFIG_CGROUP_FREEZER=y
+          CONFIG_CGROUP_NET_PRIO=y
+
+          # Resource limits & accounting
+          CONFIG_MEMCG=y
+          CONFIG_MEMCG_SWAP=y
+          CONFIG_CFS_BANDWIDTH=y
+          CONFIG_CGROUP_PIDS=y
+          CONFIG_CPUSETS=y
+          CONFIG_CGROUP_CPUACCT=y
+
+          # Hardware access / Volatile mode / tmpfs / Firmware
+          CONFIG_DEVTMPFS=y
+          CONFIG_OVERLAY_FS=y
+          CONFIG_TMPFS_POSIX_ACL=y
+          CONFIG_TMPFS_XATTR=y
+          CONFIG_FW_LOADER=y
+          CONFIG_FW_LOADER_USER_HELPER=y
+          CONFIG_FW_LOADER_COMPRESS=y
+
+          # Network isolation (NAT / gateway / none / macvlan)
+          CONFIG_NET_NS=y
+          CONFIG_VETH=y
+          CONFIG_BRIDGE=y
+          CONFIG_NETFILTER=y
+          CONFIG_BRIDGE_NETFILTER=y
+          CONFIG_NETFILTER_ADVANCED=y
+          CONFIG_NF_CONNTRACK=y
+          CONFIG_IP_NF_IPTABLES=y
+          CONFIG_IP_NF_FILTER=y
+          CONFIG_NF_NAT=y
+          CONFIG_NF_TABLES=y
+          CONFIG_IP_NF_TARGET_MASQUERADE=y
+          CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y
+          CONFIG_NETFILTER_XT_TARGET_TCPMSS=y
+          CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y
+          CONFIG_NF_CONNTRACK_NETLINK=y
+          CONFIG_NF_NAT_REDIRECT=y
+          CONFIG_IP_ADVANCED_ROUTER=y
+          CONFIG_IP_MULTIPLE_TABLES=y
+
+          # Legacy 4.9 compat
+          CONFIG_NF_CONNTRACK_IPV4=y
+          CONFIG_NF_NAT_IPV4=y
+          CONFIG_IP_NF_NAT=y
+
+          # IPv6 NAT mode (NAT66)
+          CONFIG_IPV6=y
+          CONFIG_IPV6_MULTIPLE_TABLES=y
+          CONFIG_IP6_NF_IPTABLES=y
+          CONFIG_IP6_NF_FILTER=y
+          CONFIG_IP6_NF_MANGLE=y
+          CONFIG_IP6_NF_NAT=y
+          CONFIG_IP6_NF_TARGET_MASQUERADE=y
+          CONFIG_NF_CONNTRACK_IPV6=y
+          CONFIG_NF_NAT_IPV6=y
+
+          # Macvlan mode
+          CONFIG_MACVLAN=y
+
+          # MUST BE OFF, otherwise containers have no internet
+          # CONFIG_ANDROID_PARANOID_NETWORK is not set
+
+          # User namespace
+          CONFIG_USER_NS=y
+
+          # UFW & Fail2Ban firewall support inside containers
+          CONFIG_NETFILTER_XT_MATCH_COMMENT=y
+          CONFIG_NETFILTER_XT_MATCH_STATE=y
+          CONFIG_NETFILTER_XT_MATCH_CONNTRACK=y
+          CONFIG_NETFILTER_XT_MATCH_MULTIPORT=y
+          CONFIG_NETFILTER_XT_MATCH_HL=y
+          CONFIG_IP_NF_TARGET_REJECT=y
+          CONFIG_IP6_NF_TARGET_REJECT=y
+          CONFIG_NETFILTER_XT_TARGET_LOG=y
+          CONFIG_IP_NF_TARGET_ULOG=y
+          CONFIG_NETFILTER_XT_MATCH_RECENT=y
+          CONFIG_NETFILTER_XT_MATCH_LIMIT=y
+          CONFIG_NETFILTER_XT_MATCH_HASHLIMIT=y
+          CONFIG_NETFILTER_XT_MATCH_OWNER=y
+          CONFIG_NETFILTER_XT_MATCH_PKTTYPE=y
+          CONFIG_NETFILTER_XT_MATCH_MARK=y
+          CONFIG_NETFILTER_XT_TARGET_MARK=y
+          CONFIG_IP_SET=y
+          CONFIG_IP_SET_HASH_IP=y
+          CONFIG_IP_SET_HASH_NET=y
+          CONFIG_NETFILTER_XT_SET=y
+          CONFIG_NETFILTER_NETLINK_QUEUE=y
+          CONFIG_NETFILTER_NETLINK_LOG=y
+          CONFIG_NETFILTER_XT_TARGET_NFLOG=y
+          EOF
+
+          # 3) v2 系统优化片段
+          cat << 'EOF' > ../v2-opt.config
+          # Custom version suffix
+          CONFIG_LOCALVERSION="-DipperServer-v2"
+
+          # TCP BBR + fq as kernel default (required together on Linux 4.9)
+          CONFIG_TCP_CONG_ADVANCED=y
+          CONFIG_TCP_CONG_BBR=y
+          # CONFIG_DEFAULT_CUBIC is not set
+          # CONFIG_DEFAULT_RENO is not set
+          # CONFIG_DEFAULT_WESTWOOD is not set
+          # CONFIG_DEFAULT_BIC is not set
+          CONFIG_DEFAULT_BBR=y
+          CONFIG_NET_SCH_FQ=y
+          CONFIG_NET_SCH_DEFAULT=y
+          # CONFIG_DEFAULT_PFIFO_FAST is not set
+          CONFIG_DEFAULT_FQ=y
+
+          # ZRAM compression (default switched to lz4 in zram_drv.c; zstd enabled if present)
+          CONFIG_CRYPTO_LZ4=y
+          CONFIG_CRYPTO_ZSTD=y
+
+          # Power-efficient workqueues
+          CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y
+
+          # Optional kernel samepage merging (disabled at runtime unless turned on)
+          CONFIG_KSM=y
+
+          # iptables TTL / HL targets
+          CONFIG_IP_NF_TARGET_TTL=y
+          CONFIG_IP6_NF_TARGET_HL=y
+
+          # Expose running config at /proc/config.gz
+          CONFIG_IKCONFIG=y
+          CONFIG_IKCONFIG_PROC=y
+          EOF
+
+          # 4) 合并并归一化 .config
+          make O=out ARCH=arm64 dipper_merged_defconfig
+          ARCH=arm64 scripts/kconfig/merge_config.sh -m -O out out/.config ../droidspaces.config ../v2-opt.config
+          make O=out ARCH=arm64 olddefconfig
+
+          # 5) 严格自检（不满足直接终止，防止刷进去才发现没生效）
+          echo "=== Strict v2 Config Assertions ==="
+          grep -q '^CONFIG_DEFAULT_TCP_CONG="bbr"$' out/.config || (echo "ERROR: default TCP cong is not bbr!" && grep DEFAULT_TCP_CONG out/.config && exit 1)
+          grep -q '^CONFIG_DEFAULT_NET_SCH="fq"$' out/.config || (echo "ERROR: default net sch is not fq!" && grep DEFAULT_NET_SCH out/.config && exit 1)
+          grep -q '^CONFIG_NET_SCH_FQ=y$' out/.config || (echo "ERROR: CONFIG_NET_SCH_FQ not enabled!" && exit 1)
+          grep -q '^CONFIG_CRYPTO_LZ4=y$' out/.config || (echo "ERROR: CONFIG_CRYPTO_LZ4 not enabled!" && exit 1)
+          grep -q '^CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y$' out/.config || (echo "ERROR: CONFIG_WQ_POWER_EFFICIENT_DEFAULT not enabled!" && exit 1)
+          grep -q '^CONFIG_IKCONFIG_PROC=y$' out/.config || (echo "ERROR: CONFIG_IKCONFIG_PROC not enabled!" && exit 1)
+          grep -q '^CONFIG_IP_NF_TARGET_TTL=y$' out/.config || (echo "ERROR: CONFIG_IP_NF_TARGET_TTL not enabled!" && exit 1)
+          grep -q '^CONFIG_IP6_NF_TARGET_HL=y$' out/.config || (echo "ERROR: CONFIG_IP6_NF_TARGET_HL not enabled!" && exit 1)
+          grep -q '^# CONFIG_ANDROID_PARANOID_NETWORK is not set$' out/.config || echo "WARN: check ANDROID_PARANOID_NETWORK"
+
+          echo "=== ZRAM zstd support check ==="
+          grep -E "^CONFIG_CRYPTO_(LZ4|ZSTD)=" out/.config || true
+          grep -n "zstd" drivers/block/zram/zcomp.c || echo "INFO: 4.9 zcomp.c has no zstd backend; lz4 is active."
+          echo "=== Final Key Summary ==="
+          grep -E "^(CONFIG_LOCALVERSION|CONFIG_DEFAULT_TCP_CONG|CONFIG_DEFAULT_NET_SCH|CONFIG_NET_SCH_FQ|CONFIG_CRYPTO_LZ4|CONFIG_CRYPTO_ZSTD|CONFIG_WQ_POWER_EFFICIENT_DEFAULT|CONFIG_KSM|CONFIG_IKCONFIG_PROC|CONFIG_IP_NF_TARGET_TTL|CONFIG_IP6_NF_TARGET_HL)" out/.config || true
+
+      - name: Compile kernel
+        working-directory: kernel
+        run: |
+          # 为 32 位 compat vDSO 建一个隔离目录，避免 clang --prefix=/usr/bin/ 回退到宿主的 x86_64 ld
+          rm -rf /tmp/arm32-bin && mkdir -p /tmp/arm32-bin
+          for f in /usr/bin/arm-linux-gnueabihf-*; do
+            ln -sf "$f" /tmp/arm32-bin/
+          done
+          ln -sf /usr/bin/arm-linux-gnueabihf-ld.bfd /tmp/arm32-bin/ld
+          ln -sf /usr/bin/arm-linux-gnueabihf-ld.bfd /tmp/arm32-bin/ld.bfd
+          ln -sf /usr/bin/arm-linux-gnueabihf-as /tmp/arm32-bin/as
+
+          # 打印 vdso32 链接定义，方便排查（耗时可忽略）
+          grep -nE "CLANG_TRIPLE_ARM32|CROSS_COMPILE_ARM32|CROSS_COMPILE_COMPAT|cmd_vdsold|CC_ARM32|GCC_TOOLCHAIN32" \
+            arch/arm64/kernel/vdso32/Makefile arch/arm64/Makefile || true
+
+          make -j"$(nproc)" O=out \
+            ARCH=arm64 \
+            LLVM=1 LLVM_IAS=1 \
+            CC=clang \
+            LD=ld.lld \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CLANG_TRIPLE_ARM32=arm-linux-gnueabihf- \
+            CROSS_COMPILE=/usr/bin/aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=/tmp/arm32-bin/arm-linux-gnueabihf- \
+            CROSS_COMPILE_COMPAT=/tmp/arm32-bin/arm-linux-gnueabihf- \
+            KCFLAGS="-Wno-error" \
+            Image.gz-dtb
+
+      - name: Package with AnyKernel3
+        run: |
+          test -f kernel/out/arch/arm64/boot/Image.gz-dtb || (ls -la kernel/out/arch/arm64/boot/ && exit 1)
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb anykernel3/
+
+          cat << 'EOF' > anykernel3/anykernel.sh
+          ### AnyKernel3 Ramdisk Mod Script
+          ### AnyKernel setup
+          properties() { '
+          kernel.string=Mi8-dipper LOS22.2 Droidspaces v2 (BBR+fq, LZ4)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=dipper
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; } # end properties
+
+          boot_attributes() {
+            set_perm_recursive 0 0 755 644 $RAMDISK/*;
+            set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          } # end attributes
+
+          BLOCK=/dev/block/bootdevice/by-name/boot;
+          IS_SLOT_DEVICE=0;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+          cd anykernel3
+          zip -r9 ../Mi8-dipper-LOS22.2-Droidspaces-v2-Kernel.zip * -x .git README.md "*placeholder"
+
+      - name: Upload kernel zip and final config
+        uses: actions/upload-artifact@v4
+        with:
+          name: Mi8-dipper-LOS22.2-Droidspaces-v2-Kernel
+          path: |
+            Mi8-dipper-LOS22.2-Droidspaces-v2-Kernel.zip
+            kernel/out/.config
+          if-no-files-found: error
